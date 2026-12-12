@@ -104,9 +104,8 @@ class MuxUploadController extends Controller
             'test'            => $test,
             'mux_payload'     => $normalized,
             'creator_id'      => $creatorId,
-            'external_id'     => $externalId,
+            'external_id'     => $externalId ?? $passthrough,
             'source_app'      => $sourceApp,
-            'title'           => $data['title'] ?? ($data['filename'] ?? null),
         ]);
 
         return response()->json([
