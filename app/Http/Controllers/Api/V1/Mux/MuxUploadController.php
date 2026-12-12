@@ -38,9 +38,87 @@ class MuxUploadController extends Controller
 
     public function store(Request $request): JsonResponse
     {
+        $data = $request->validate([
+            'title'           => ['nullable', 'string', 'max:512'],
+            'filename'        => ['nullable', 'string', 'max:512', 'regex:/\.(mp4|mov|m4v|avi|webm|mkv|wmv|flv|mpeg|mpg|3gp|ogv|ts|mxf)$/i'],
+            'playback_policy' => ['nullable', 'in:public,signed'],
+            'video_quality'   => ['nullable', 'in:basic,plus,premium'],
+            'test'            => ['nullable', 'boolean'],
+            'creator_id'      => ['nullable', 'string', 'max:128'],
+            'external_id'     => ['nullable', 'string', 'max:128'],
+            'passthrough'     => ['nullable', 'string', 'max:255'],
+            'source_app'      => ['nullable', 'string', 'max:128'],
+            'cors_origin'     => ['nullable', 'string', 'max:255'],
+        ], [
+            'filename.regex' => 'El archivo no es un video compatible. Formatos permitidos: MP4, MOV, M4V, AVI, WebM, MKV, WMV, FLV, MPEG, MPG, 3GP, OGV, TS o MXF.',
+        ]);
+
+        $passthrough = !empty($data['passthrough']) ? $data['passthrough'] : ('pv-' . \Illuminate\Support\Str::uuid()->toString());
+        $policy      = $data['playback_policy'] ?? $this->mux->defaultPlaybackPolicy();
+        $quality     = $data['video_quality'] ?? config('mux.video_quality', 'basic');
+        $test        = (bool) ($data['test'] ?? config('mux.test_mode', false));
+
+        $creatorId  = !empty($data['creator_id']) ? (string) $data['creator_id'] : null;
+        $externalId = !empty($data['external_id']) ? (string) $data['external_id'] : null;
+        $sourceApp  = !empty($data['source_app']) ? (string) $data['source_app'] : null;
+        $muxExternalId = $externalId ?? (mb_strlen($passthrough, 'UTF-8') <= 128 ? $passthrough : null);
+
+        $meta = array_filter([
+            'title'       => $data['title'] ?? ($data['filename'] ?? null),
+            'creator_id'  => $creatorId,
+            'external_id' => $muxExternalId,
+        ], function ($v) { return $v !== null; });
+
+        try {
+            $upload = $this->mux->createDirectUpload([
+                'cors_origin'       => $data['cors_origin'] ?? '*',
+                'passthrough'       => $passthrough,
+                'test'              => $test,
+                'playback_policies' => [$policy],
+                'video_quality'     => $quality,
+                'meta'              => $meta,
+            ]);
+        } catch (ApiException $e) {
+            return $this->muxError($e);
+        }
+
+        $normalized = $this->mux->normalizeUpload($upload);
+        $uploadId   = $normalized['id'];
+        $ttl        = (int) config('mux.reservation_ttl', 86400);
+
+        Cache::put($this->cacheKey($uploadId), [
+            'upload_id'       => $uploadId,
+            'passthrough'     => $passthrough,
+            'playback_policy' => $policy,
+            'source'          => 'direct',
+            'confirmed'       => false,
+            'created_at'      => now()->toIso8601String(),
+        ], now()->addSeconds($ttl));
+
+        $model = $this->store->recordReservation([
+            'upload_id'       => $uploadId,
+            'status'          => 'waiting',
+            'playback_policy' => $policy,
+            'passthrough'     => $passthrough,
+            'source'          => 'direct',
+            'test'            => $test,
+            'mux_payload'     => $normalized,
+            'creator_id'      => $creatorId,
+            'external_id'     => $externalId,
+            'source_app'      => $sourceApp,
+            'title'           => $data['title'] ?? ($data['filename'] ?? null),
+        ]);
+
         return response()->json([
-            'message' => 'Las cargas directas están deshabilitadas. Envía el video al endpoint relay para validar el contenido antes de contactar Mux.',
-        ], 422);
+            'data' => [
+                'upload_id'       => $uploadId,
+                'upload_url'      => $normalized['url'] ?? null,
+                'status'          => $normalized['status'] ?? 'waiting',
+                'playback_policy' => $policy,
+                'passthrough'     => $passthrough,
+                'reference_id'    => $model ? $model->id : null,
+            ],
+        ], 201);
     }
 
     /* 2) Estado de la subida --------------------------------------------- */
